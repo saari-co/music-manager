@@ -151,6 +151,8 @@ def prepare_musicbrainz_preflight(
     consent_source: str,
 ) -> MusicBrainzPreflight:
     """Validate consent and one schema 1 run without client or cache access."""
+    if not isinstance(enabled, bool):
+        raise MusicBrainzBoundaryError("MusicBrainz consent must be a boolean")
     if not enabled:
         raise MusicBrainzConsentRequired(
             "MusicBrainz is disabled; use --musicbrainz or set "
@@ -160,14 +162,16 @@ def prepare_musicbrainz_preflight(
         raise MusicBrainzBoundaryError(
             "enabled MusicBrainz consent source must be 'cli' or 'config'"
         )
-    if run_directory.is_symlink():
-        raise ArtifactValidationError("scan run directory cannot be a symlink")
+    _reject_symlinked_scan_run(run_directory)
     if not run_directory.is_dir():
         raise ArtifactValidationError(
             f"scan run directory does not exist: {run_directory}"
         )
+    manifest_path = run_directory / "scan_manifest.json"
+    if manifest_path.is_symlink():
+        raise ArtifactValidationError("scan manifest cannot be a symlink")
 
-    artifacts = validate_artifact_set(run_directory / "scan_manifest.json")
+    artifacts = validate_artifact_set(manifest_path)
     manifest = artifacts.manifest
     if run_directory.name != str(manifest.scan_id):
         raise ArtifactValidationError(
@@ -203,6 +207,28 @@ def open_musicbrainz_client_boundary(
         preflight=preflight,
         client=client,
     )
+
+
+def _reject_symlinked_scan_run(run_directory: Path) -> None:
+    """Reject a scan run whose own path follows a symlink.
+
+    Ancestors above the nearest existing directory are not inspected, so an
+    operating-system symlink such as ``/var`` does not reject a normal child.
+    The parent is checked before existence because existence follows
+    intermediate symlinks.
+    """
+    current = run_directory
+    while True:
+        if current.is_symlink():
+            raise ArtifactValidationError("scan run directory cannot be a symlink")
+        parent = current.parent
+        if parent == current:
+            break
+        if parent.is_symlink():
+            raise ArtifactValidationError("scan run directory cannot be a symlink")
+        if current.exists():
+            break
+        current = parent
 
 
 def _validate_search_result(

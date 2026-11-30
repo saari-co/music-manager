@@ -175,6 +175,7 @@ def run_musicbrainz_match(
     )
     preflight = boundary.preflight
     client = boundary.client
+    pipeline_error: BaseException | None = None
     try:
         if on_pre_request is not None:
             on_pre_request(preflight)
@@ -194,8 +195,11 @@ def run_musicbrainz_match(
             summary=_summarize(subjects, scoring, client),
             consent_source=preflight.consent_source,
         )
+    except BaseException as error:
+        pipeline_error = error
+        raise
     finally:
-        _close_client(client)
+        _close_client(client, pending=pipeline_error)
 
 
 def _retrieve_candidates(
@@ -261,7 +265,20 @@ def _summarize(
     )
 
 
-def _close_client(client: MusicBrainzClient) -> None:
+def _close_client(
+    client: MusicBrainzClient,
+    *,
+    pending: BaseException | None = None,
+) -> None:
+    """Close the client without hiding an earlier pipeline failure."""
     close = getattr(client, "close", None)
-    if callable(close):
+    if not callable(close):
+        return
+    try:
         close()
+    except Exception as close_error:
+        if pending is None:
+            raise
+        pending.add_note(
+            f"MusicBrainz client close raised {type(close_error).__name__}"
+        )
