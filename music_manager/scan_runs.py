@@ -23,7 +23,7 @@ from music_manager.artifact_schema import (
 )
 from music_manager.models import ScanFinding, ScanResult
 from music_manager.scanner import MetadataLoader, scan_library
-from music_manager.utils import clean_error
+from music_manager.utils import clean_error, require_real_directory
 
 
 Clock = Callable[[], datetime]
@@ -64,9 +64,10 @@ def _create_run_directory(
     reports_root: Path,
     scan_id_factory: ScanIdFactory,
 ) -> tuple[UUID, Path]:
-    if reports_root.is_symlink():
-        raise ValueError("reports directory cannot be a symlink")
-    reports_root.mkdir(parents=True, exist_ok=True)
+    require_real_directory(
+        reports_root,
+        "reports directory cannot be a symlink",
+    )
     for _attempt in range(100):
         scan_id = scan_id_factory()
         _validate_scan_id(scan_id)

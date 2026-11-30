@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import math
 import os
 import re
 import stat
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl; non-blocking probes are POSIX-only.
+    fcntl = None
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple
@@ -48,11 +54,60 @@ def metadata_reader_available() -> bool:
     return mutagen is not None
 
 
+def _open_regular_nofollow(path: Path) -> int:
+    """Open one regular file without following a final-component symlink."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0) if fcntl is not None else 0
+    flags |= nofollow | nonblock
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EINVAL, "only regular files are scanned")
+        if nonblock:
+            current = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+            fcntl.fcntl(descriptor, fcntl.F_SETFL, current & ~nonblock)
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+class _NamedBinaryReader:
+    """Binary reader whose name Mutagen can score without reopening the path.
+
+    ``BufferedReader.name`` is read-only, and a path-like object would make
+    Mutagen open that path again and follow a swapped symlink.
+    """
+
+    def __init__(self, handle: Any, name: str) -> None:
+        self._handle = handle
+        self.name = name
+
+    def read(self, size: int = -1) -> bytes:
+        return self._handle.read(size)
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._handle.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._handle.tell()
+
+    def close(self) -> None:
+        self._handle.close()
+
+
 def _load_metadata(path: Path) -> Any:
-    """Load one file with Mutagen without saving or modifying it."""
+    """Load one regular file with Mutagen without following symlinks."""
     if mutagen is None:
         raise RuntimeError("Mutagen is not installed")
-    return mutagen.File(path)
+    descriptor = _open_regular_nofollow(path)
+    handle = os.fdopen(descriptor, "rb")
+    reader = _NamedBinaryReader(handle, os.fspath(path))
+    try:
+        return mutagen.File(reader)
+    finally:
+        reader.close()
 
 
 def _source_relative(path: Path, source: Path) -> str:
@@ -246,6 +301,14 @@ def _populate_stat(
         )
     if stat.S_ISLNK(stat_result.st_mode):
         return _symlink_finding(record.relative_path)
+    if not stat.S_ISREG(stat_result.st_mode):
+        return _error_finding(
+            record,
+            OSError("only regular files are scanned"),
+            source,
+            stage="stat",
+            error_code="unsupported_file",
+        )
     record.file_size_bytes = stat_result.st_size
     record.modified_time_ns = stat_result.st_mtime_ns
     record.file_fingerprint = make_file_fingerprint(
@@ -378,6 +441,24 @@ def _scan_audio_file(
         if stat_finding.error_code == "symlink_skipped":
             return None, findings
         return record, findings
+
+    try:
+        probe = _open_regular_nofollow(path)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return None, [_symlink_finding(record.relative_path)]
+        findings.append(
+            _error_finding(
+                record,
+                error,
+                source,
+                stage="metadata",
+                error_code="metadata_read_failed",
+            )
+        )
+        return record, findings
+    else:
+        os.close(probe)
 
     try:
         loader = metadata_loader or _load_metadata

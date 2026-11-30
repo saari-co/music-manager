@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import socket
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -233,15 +235,20 @@ class MusicBrainzCache:
         self._connection = self._open()
 
     def _open(self) -> sqlite3.Connection:
-        if self.path.is_symlink():
+        if self.path.is_symlink() or self.path.parent.is_symlink():
             raise MusicBrainzCacheError("MusicBrainz cache path is unsafe")
         try:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.path.parent.is_symlink() or not self.path.parent.is_dir():
+                raise MusicBrainzCacheError("MusicBrainz cache path is unsafe")
             _restrict_permissions(self.path.parent, 0o700)
+            _create_private_regular_file(self.path)
             connection = sqlite3.connect(self.path, check_same_thread=False)
             self._initialize(connection)
             _restrict_permissions(self.path, 0o600)
             return connection
+        except MusicBrainzCacheError:
+            raise
         except (OSError, sqlite3.DatabaseError):
             raise MusicBrainzCacheError(
                 "MusicBrainz cache initialization failed"
@@ -335,8 +342,36 @@ class MusicBrainzCache:
 
 
 def _restrict_permissions(path: Path, mode: int) -> None:
-    if os.name != "nt":
+    if os.name == "nt":
+        return
+    if path.is_symlink():
+        raise MusicBrainzCacheError("MusicBrainz cache path is unsafe")
+    try:
+        os.chmod(path, mode, follow_symlinks=False)
+    except TypeError:
+        if path.is_symlink():
+            raise MusicBrainzCacheError("MusicBrainz cache path is unsafe") from None
         path.chmod(mode)
+
+
+def _create_private_regular_file(path: Path) -> None:
+    """Create or reuse a regular cache file without following a symlink."""
+    if path.is_symlink():
+        raise MusicBrainzCacheError("MusicBrainz cache path is unsafe")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise MusicBrainzCacheError("MusicBrainz cache path is unsafe") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise MusicBrainzCacheError("MusicBrainz cache path is unsafe")
+    finally:
+        os.close(descriptor)
 
 
 def _validate_cache_key(value: str) -> None:

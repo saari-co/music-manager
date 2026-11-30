@@ -7,12 +7,46 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
 import yaml
+from yaml.constructor import ConstructorError
 
 
 DEFAULT_CONFIG_FILENAME = "music-manager.yml"
 PATH_MODES = {"absolute", "relative"}
 SUPPORTED_CONFIG_KEYS = {"ignore", "musicbrainz", "path_mode"}
 SUPPORTED_MUSICBRAINZ_KEYS = {"enabled"}
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate keys instead of keeping the last."""
+
+    def construct_mapping(self, node: yaml.Node, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise ConstructorError(
+                None,
+                None,
+                "expected a mapping node, but found %s" % node.id,
+                node.start_mark,
+            )
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _read_yaml_document(config_file: Any) -> Any:
+    loader = _UniqueKeyLoader(config_file)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 @dataclass(frozen=True)
@@ -87,7 +121,7 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
 
     try:
         with config_path.open(encoding="utf-8") as config_file:
-            data = _validate_mapping(yaml.safe_load(config_file))
+            data = _validate_mapping(_read_yaml_document(config_file))
     except yaml.YAMLError as error:
         raise ValueError(f"invalid YAML in {config_path}: {error}") from error
 

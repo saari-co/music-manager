@@ -6,6 +6,7 @@ stats, modifies, or otherwise accesses the music paths contained in a report.
 
 from __future__ import annotations
 
+import math
 import unicodedata
 from collections import defaultdict
 from typing import DefaultDict, Dict, List, Sequence, Tuple
@@ -45,13 +46,23 @@ def normalize_metadata(value: str) -> str:
     return " ".join(normalized.split())
 
 
+def _validate_duration_tolerance(duration_tolerance: float) -> float:
+    if isinstance(duration_tolerance, bool) or not isinstance(
+        duration_tolerance,
+        (int, float),
+    ):
+        raise ValueError("duration tolerance must be a finite non-negative value")
+    if not math.isfinite(duration_tolerance) or duration_tolerance < 0:
+        raise ValueError("duration tolerance must be a finite non-negative value")
+    return float(duration_tolerance)
+
+
 def find_duplicate_groups(
     records: Sequence[ScanRecord],
     duration_tolerance: float = DEFAULT_DURATION_TOLERANCE,
 ) -> List[DuplicateGroup]:
     """Group readable tracks with matching identity and nearby durations."""
-    if duration_tolerance < 0:
-        raise ValueError("duration tolerance must be non-negative")
+    duration_tolerance = _validate_duration_tolerance(duration_tolerance)
 
     identities: DefaultDict[Tuple[str, str], List[ScanRecord]] = defaultdict(list)
     for record in records:

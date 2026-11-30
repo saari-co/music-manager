@@ -11,11 +11,12 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PureWindowsPath
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from music_manager.analyzer import QUALITY_BUCKETS
 from music_manager.config import PATH_MODES
 from music_manager.models import CsvValue, LibraryAnalysis, ScanRecord
+from music_manager.utils import require_real_directory
 
 
 CSV_FIELDNAMES = [
@@ -146,12 +147,32 @@ def _write_rows(
     fieldnames: Sequence[str],
     rows: Iterable[Mapping[str, CsvValue]],
 ) -> None:
-    """Write dictionaries to one UTF-8 CSV report."""
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    with report_path.open("w", encoding="utf-8", newline="") as report_file:
-        writer = csv.DictWriter(report_file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    """Atomically write one UTF-8 CSV report without following symlinks."""
+    require_real_directory(
+        report_path.parent,
+        "report directory cannot be a symlink",
+    )
+    temporary = report_path.parent / f".{report_path.name}.{uuid4().hex}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(temporary, flags, 0o644)
+        with os.fdopen(
+            descriptor,
+            "w",
+            encoding="utf-8",
+            newline="",
+        ) as report_file:
+            writer = csv.DictWriter(report_file, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+            report_file.flush()
+            os.fsync(report_file.fileno())
+        os.replace(temporary, report_path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _validate_path_mode(path_mode: str) -> None:
@@ -800,7 +821,10 @@ def write_legacy_analysis_reports(
     analysis: LibraryAnalysis, output_directory: Path
 ) -> Dict[str, Path]:
     """Write flat v0.2 analysis reports without schema 1 provenance."""
-    output_directory.mkdir(parents=True, exist_ok=True)
+    require_real_directory(
+        output_directory,
+        "report directory cannot be a symlink",
+    )
     paths = {
         name: output_directory / filename
         for name, filename in ANALYSIS_REPORT_FILENAMES.items()
